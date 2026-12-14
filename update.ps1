@@ -1,5 +1,5 @@
 ﻿# TKS 리포트 → GitHub 동기화 (머신 독립 — 노트북/사무실 어디서든 동작)
-# OneDrive의 마감리뷰 + 장전프리핑 + 종목분석 .md를 이 repo로 복사 → pull → commit → push
+# 날짜별 원본을 연도별 폴더에서 읽어 종류별 GitHub 디렉터리로 동기화
 # 실행: 같은 폴더의 "동기화.bat" 더블클릭 (또는 우클릭 → PowerShell에서 실행)
 
 $ErrorActionPreference = "Stop"
@@ -19,24 +19,63 @@ if (-not $base) {
     exit 1
 }
 
-Set-Location $repo
-git pull --no-edit 2>&1 | Out-Host                      # 다른 PC에서 올린 것 먼저 받아오기(충돌 방지)
-
-Copy-Item "$base\2026_시장정리\*.md"   "$repo\reports\"   -Force   # 마감 리뷰
-Copy-Item "$base\2026_장전프리핑\*.md"  "$repo\premarket\" -Force   # 장전 프리핑
-
-# 종목 분석 리포트 (폴더가 비어있어도 sync 안 깨지게 가드)
-$analysisSrc = Join-Path $base "종목분석리포트"
-New-Item -ItemType Directory -Force -Path "$repo\analysis" | Out-Null
-if (Test-Path "$analysisSrc\*.md") { Copy-Item "$analysisSrc\*.md" "$repo\analysis\" -Force }
-
-# 실시간 특징주 아카이브 (realtime_teuk_bot.py가 날짜별 .md 생성)
-$teukjuSrc = Join-Path $base "2026_특징주"
-New-Item -ItemType Directory -Force -Path "$repo\teukju" | Out-Null
-if (Test-Path "$teukjuSrc\*.md") { Copy-Item "$teukjuSrc\*.md" "$repo\teukju\" -Force }
-
-git add reports premarket analysis teukju
-$msg = "reports update " + (Get-Date -Format "yyyy-MM-dd HH:mm")
-git commit -m $msg
-if ($LASTEXITCODE -eq 0) { git push; Write-Host "`n[OK] 동기화 완료 — 1~2분 후 사이트 반영." -ForegroundColor Green }
-else { Write-Host "`n[i] 변경된 리포트 없음 (올릴 것 없음)." -ForegroundColor Cyan }
+Set-Location -LiteralPath $repo
+function Invoke-ReportGit {
+    & git @args
+    if ($LASTEXITCODE -ne 0) { throw "git $($args[0]) 실패 (exit $LASTEXITCODE)" }
+}
+try {
+    Invoke-ReportGit pull --ff-only
+    $map = @{ '시장정리'='reports'; '장전프리핑'='premarket'; '특징주'='teukju' }
+    $folders = @(Get-ChildItem -LiteralPath $base -Directory | Where-Object {
+        $_.Name -match '^[0-9]{4}_(시장정리|장전프리핑|특징주)$' -or $_.Name -eq '종목분석리포트'
+    })
+    if (-not ($folders | Where-Object { $_.Name -match '^[0-9]{4}_' })) { throw "연도별 원본 폴더 없음: $base" }
+    $plan = @{}
+    foreach ($folder in $folders) {
+        $dest = 'analysis'
+        if ($folder.Name -match '^([0-9]{4})_(.+)$') { $dest = $map[$Matches[2]] }
+        foreach ($file in Get-ChildItem -LiteralPath $folder.FullName -File -Filter '*.md') {
+            $rel = "$dest/" + $file.Name
+            if ($plan.ContainsKey($rel)) { throw "연도 폴더 간 파일명 중복: $rel" }
+            $plan[$rel] = $file.FullName
+        }
+    }
+    if (-not $plan.Count) { throw '동기화할 원본 MD 없음' }
+    # 기존 스테이징, 삭제 및 다른 작업 파일은 커밋하지 않는다.
+    git diff --cached --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Git 스테이징 상태 확인 필요' }
+    foreach ($dest in @('reports','premarket','teukju','analysis')) {
+        New-Item -ItemType Directory -Path (Join-Path $repo $dest) -Force | Out-Null
+    }
+    $batch = @()
+    foreach ($rel in $plan.Keys) {
+        $batch += $rel
+        $target = Join-Path $repo $rel
+        $src = $plan[$rel]
+        if ((Test-Path -LiteralPath $target -PathType Leaf) -and
+            ((Get-FileHash -LiteralPath $src).Hash -eq (Get-FileHash -LiteralPath $target).Hash)) { continue }
+        Copy-Item -LiteralPath $src -Destination $target -Force
+    }
+    for ($i=0; $i -lt $batch.Count; $i+=40) {
+        $chunk = $batch[$i..([Math]::Min($i+39,$batch.Count-1))]
+        Invoke-ReportGit --literal-pathspecs add -- @chunk
+    }
+    git diff --cached --quiet
+    if ($LASTEXITCODE -eq 1) {
+        Invoke-ReportGit commit -m ("reports update " + (Get-Date -Format "yyyy-MM-dd HH:mm"))
+    } elseif ($LASTEXITCODE -ne 0) { throw '변경 확인 실패' }
+    # 이전 실행에서 push만 실패했다면 파일 변경이 없어도 다시 보낸다.
+    $pending = Invoke-ReportGit rev-list --count '@{upstream}..HEAD'
+    if ([int]$pending -gt 0) {
+        $other = @(Invoke-ReportGit log --format=%s '@{upstream}..HEAD' | Where-Object { $_ -notmatch '^reports update [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$' })
+        if ($other.Count) { throw '리포트 외 미전송 커밋 확인 필요' }
+        Invoke-ReportGit push
+        Write-Host "[OK] 리포트 push 성공" -ForegroundColor Green
+    } else {
+        Write-Host "[i] 변경된 리포트 없음" -ForegroundColor Cyan
+    }
+} catch {
+    Write-Host "[!] 동기화 실패: $_" -ForegroundColor Red
+    exit 1
+}
